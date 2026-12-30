@@ -12,13 +12,12 @@ The fix has two parts:
 
 | File | Purpose |
 |---|---|
-| `cec-sync.py` | Follows the TV's CEC log (`/var/log/cecmessages`, woken instantly via inotify) and sets the TV's volume value to the soundbar's real value with `luna-send … setVolume`. It also sends a "key released" after quick volume taps (see [Tapping](#tapping)). |
-| `60-volume-osd` | A webOS Homebrew `init.d` script. It starts `cec-sync.py` and bind-mounts patched copies of the compositor's volume QML files, so the OSD shows the number and bar for external outputs as well. The OSD only shows values coming from the soundbar, never the TV's own key-press counter. |
+| `cec-sync.py` | Receives volume reports directly from the HDMI-CEC bus (`/dev/cec0`). If the device is unavailable, it reads `/var/log/cecmessages` and periodically retries the device. It uses `luna-send … setVolume` to update the TV's ARC volume counter and handles quick volume taps (see [Tapping](#tapping)). |
+| `60-volume-osd` | A webOS Homebrew `init.d` script that starts `cec-sync.py` and bind-mounts patched copies of the compositor's volume QML files. |
 
-Properties:
-
-- **Only the value reported by the soundbar is shown.** The TV never counts on its own.
-- Nothing is changed while the TV or the soundbar is muted, because `setVolume` would unmute.
+- The OSD shows the soundbar's reported volume as a number and bar. The up and down arrows animate as soon as the TV registers a volume press, while the number waits for the soundbar's report.
+- When the TV wakes from standby, the OSD suppresses the brief pop-up from the automatic switch to the internal speakers while HDMI-ARC reconnects.
+- Volume updates are skipped while the TV or soundbar is muted. The sync only updates an active ARC output that webOS does not already synchronize.
 - **No system files are modified permanently.** The QML files are overlaid from `/tmp` with `mount --bind`. Without the init script, a reboot restores the originals.
 - Safety nets:
   - If the expected code in the QML files has changed (e.g. after a firmware update), nothing is applied and a line is written to the log.
@@ -29,9 +28,9 @@ Properties:
 
 When you tap the volume key quickly, the TV often sends a new "key pressed" without a "key released" in between. Many soundbars treat that as a held key and jump several steps (e.g. 10 taps up, 12 steps down again).
 
-`cec-sync.py` therefore watches the remote (`/dev/input`, read-only, keys still reach the TV) and the CEC bus (`/dev/cec0` in monitor mode, so the TV's CEC service still gets every message). If the TV sends "key pressed" and the volume key is already released, it sends "key released" (`05 45`) itself, so each tap is exactly one step. While you hold the key, it does nothing and the soundbar repeats on its own as before.
+`cec-sync.py` therefore watches the remote (`/dev/input`, read-only, keys still reach the TV) and the CEC bus (`/dev/cec0` in monitor mode, so the TV's CEC service still gets every message). If the TV sends "key pressed" and the volume key is already released, it sends "key released" (`05 45`) itself so the soundbar can treat taps as separate presses. While you hold the key, it does nothing and the soundbar repeats on its own as before.
 
-If `/dev/cec0` can't be opened, only this part stops (a line is written to the log), the volume sync keeps running. If no remote can be read, nothing is sent. To turn it off without a restart:
+If `/dev/cec0` is unavailable, tap handling pauses and periodically retries. Volume sync falls back to the CEC log. Tap handling needs a readable remote. To disable tap handling on a running TV, create this file.
 
 ```sh
 ssh root@<TV-IP> 'touch /home/root/volume-osd/no-tap'
@@ -71,7 +70,7 @@ Before installing, check that your soundbar reports its volume. Run this on the 
 tail -f /var/log/cecmessages | grep 507A
 ```
 
-You should see lines containing `RX507A` followed by two hex digits (e.g. `RX507A1E` = volume 30). If nothing shows up, your soundbar does not report its volume over CEC and this fix cannot work.
+A line containing `RX507A` followed by two hex digits confirms the soundbar reported its volume (for example, `RX507A1E` means volume 30). An empty log is inconclusive because the direct CEC monitor can receive reports independently of the TV log.
 
 ## Installation
 
@@ -91,6 +90,8 @@ ssh root@<TV-IP> '/var/lib/webosbrew/init.d/60-volume-osd'
 ```
 
 On the first run the UI reloads once, so the screen goes black for a moment.
+
+If you are updating an existing installation, copy both files over the old versions and reboot the TV to load them.
 
 The log is at `/home/root/volume-osd/log.txt`. A line ending in `aktiv` means everything was applied. A line saying `Original hat sich geändert – nichts eingesetzt` means your firmware's QML files differ and nothing was patched. `QML-Dateien nicht gefunden` means the files don't exist at all on your firmware (e.g. webOS 11), so it is not supported yet. (Log messages and code comments are in German.)
 
@@ -123,7 +124,7 @@ ssh root@<TV-IP> 'rm /var/lib/webosbrew/init.d/60-volume-osd; rm -r /home/root/v
 ## Known limitations
 
 - The OSD cannot be faster than the soundbar. CEC is slow: a key press takes about 0.1 s on the bus, and the Polk Command Bar answers about 0.1 s later.
-- When you press quickly, the TV's CEC service often logs the soundbar's reply only together with the next key press, and several replies can arrive at once. Only the newest one is shown, so intermediate numbers can be skipped. The final value is always the soundbar's.
+- During rapid presses, several reports can arrive together. The OSD may skip intermediate numbers as it catches up to the latest report. In log fallback mode, the TV may delay writing reports, so the display can take longer to catch up.
 - The TV sends at most about 4 volume presses per second. If you tap faster, it drops some, and the soundbar goes fewer steps than you pressed.
 - Soundbars only accept "one step up/down" over CEC. Setting an absolute volume needs CEC 2.0 ("Set Audio Volume Level"), which the Polk Command Bar (CEC 1.4) rejects.
 - The QML patch works by text replacement, so it may switch itself off after a firmware update. That is intentional: no number is better than a broken UI.

@@ -23,8 +23,7 @@ INPUT_EVENT = struct.Struct("llHHi")
 KEY_VOLUMEDOWN, KEY_VOLUMEUP = 114, 115
 HOLD = 0.35   # so lange nach dem Drücken auf das Loslassen warten, danach gilt die Taste als gehalten
 
-tv = {"volume": None, "mute": None}   # aus der getVolume-Subscription
-last_key = 0.0
+tv = {}   # Atomarer Schnappschuss aus getVolume
 
 
 def log(msg):
@@ -38,6 +37,7 @@ def die_with_parent():
 
 
 def subscribe():
+    global tv
     # TV-Zustand mitlesen; luna-send gibt seine Ausgabe nur zuverlässig an ein Terminal aus
     while True:
         master, slave = os.openpty()
@@ -58,13 +58,14 @@ def subscribe():
             for line in lines:
                 try:
                     st = json.loads(line)["volumeStatus"]
-                    tv["volume"], tv["mute"] = st["volume"], st["muteStatus"]
+                    if isinstance(st, dict):
+                        tv = st
                 except (ValueError, KeyError, TypeError):
                     pass
         p.kill()
         p.wait()
         os.close(master)
-        tv["volume"] = tv["mute"] = None
+        tv = {}
         time.sleep(1)
 
 
@@ -77,29 +78,141 @@ def offset():
         return 0
 
 
-def apply(status):
-    if status & 0x80:                 # Soundbar stumm
-        return
-    vol = status & 0x7F
-    if vol > 100:
-        return
-    vol = max(0, min(100, vol + offset()))
-    if tv["mute"] is not False:       # TV stumm (oder unbekannt): nicht anfassen
-        return
-    # Nach einem Tastendruck immer setzen: der TV hat dann selbst mitgezählt und kann zufällig schon auf
-    # dem Wert stehen – die Anzeige übernimmt aber nur Werte mit cause "setVolume" und bliebe sonst
-    # stehen. Ohne Tastendruck nur bei Abweichung, damit die Anzeige nicht grundlos aufgeht.
-    if tv["volume"] == vol and time.monotonic() - last_key > KEY_WINDOW:
-        return
-    subprocess.run(["luna-send", "-n", "1", AUDIO + "setVolume", '{"volume":%d}' % vol],
-                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    tv["volume"] = vol
+
+def set_counter(vol):
+    # Nur den nicht synchronisierten ARC-Zaehler des TVs korrigieren.
+    try:
+        p = subprocess.run(["luna-send", "-n", "1", AUDIO + "setVolume",
+                            '{"soundOutput":"external_arc","volume":%d}' % vol],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=1.0)
+        return p.returncode == 0 and json.loads(p.stdout).get("returnValue") is True
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return False
+
+
+class VolumeSync:
+    def __init__(self):
+        self.from_log = False
+        self.last_key = -100.0
+        self.direction = 0
+        self.confirmed = None
+        self.pending = None
+        self.due = self.expires = 0
+        self.clock_offset = time.time() - time.monotonic()
+
+    def resume_check(self):
+        # Bei Quickboot kann die TV-Uhr weiterspringen, waehrend monotonic steht.
+        if abs(time.time() - time.monotonic() - self.clock_offset) > 1:
+            # Vorigen Wert nur als Vergleich behalten, nie erneut senden.
+            reference = self.confirmed
+            self.__init__()
+            self.confirmed = reference
+        if self.confirmed is None:
+            state = tv
+            if state.get("soundOutput") == "external_arc" and isinstance(state.get("volume"), int):
+                self.confirmed = state["volume"]
+
+    def key(self, direction, now):
+        self.last_key, self.direction = now, direction
+        if self.pending is not None:
+            self.defer_opposite(now)
+
+    def defer_opposite(self, now):
+        # Ein spaeter Bericht zur vorherigen Taste darf kurz auf Korrektur warten.
+        if (self.from_log and self.confirmed is not None and now - self.last_key < 0.8
+                and (self.pending - self.confirmed) * self.direction < 0):
+            self.due = min(self.expires, now + 0.65)
+
+    def report(self, status, now):
+        if status > 100:    # inkl. Mute und unbekannter Lautstaerke
+            self.pending = None
+            return
+        vol = max(0, min(100, status + offset()))
+        if vol == self.pending:
+            return
+        self.pending, self.due, self.expires = vol, now + 0.025, now + 1.2
+        self.defer_opposite(now)
+
+    def timeout(self, now):
+        return max(0, min(1.0, self.due - now)) if self.pending is not None else 1.0
+
+    def flush(self, now):
+        vol = self.pending
+        if vol is None or now < self.due:
+            return
+        state = tv
+        if now > self.expires:
+            self.pending = None
+            return
+        if not state or state.get("soundOutput") != "external_arc":
+            # ARC wird beim Aufwachen teilweise erst nach dem Bericht aktiv.
+            self.due = now + 0.08
+            return
+        self.pending = None
+        if (state.get("muteStatus") is not False or state.get("activeStatus") is False
+                or state.get("volumeSyncable") is not False):
+            return
+        # Wiederholte Angaben desselben Pegels nicht gegen neue Tasten schreiben.
+        # Bei einer Aenderung sofort bestaetigen, selbst wenn der TV schon mitgezaehlt hat.
+        unchanged = self.confirmed == vol
+        self.confirmed = vol
+        if unchanged:
+            if state.get("volume") == vol:
+                return
+            if now - self.last_key < 0.45:
+                self.pending = vol
+                self.due = self.last_key + 0.45
+                return
+        if state.get("volume") == vol and now - self.last_key > KEY_WINDOW:
+            return
+        if not set_counter(vol):
+            self.confirmed = None
+
+
+def monitor(sync):
+    # Eigene passive Kopie, unabhaengig von Logpufferung und dem Senden des Tastenaus.
+    mon = os.open("/dev/cec0", os.O_RDWR | os.O_NONBLOCK)
+    try:
+        fcntl.ioctl(mon, CEC_S_MODE, struct.pack("I", CEC_MODE_MONITOR))
+        buf = bytearray(CEC_MSG.size)
+        while True:
+            ready = select.select([mon], [], [], sync.timeout(time.monotonic()))[0]
+            sync.resume_check()
+            if ready:
+                # Bereits gepufferte Pakete vor dem naechsten OSD-Update abarbeiten.
+                for _ in range(64):
+                    try:
+                        fcntl.ioctl(mon, CEC_RECEIVE, buf)
+                    except BlockingIOError:
+                        break
+                    msg = CEC_MSG.unpack(buf)
+                    data = msg[6][:msg[2]]
+                    now = time.monotonic()
+                    if data in (b"\x05\x44\x41", b"\x05\x44\x42") and msg[9] & 1:
+                        sync.key(1 if data[2] == 0x41 else -1, now)
+                    elif len(data) == 3 and data[:2] == b"\x50\x7a" and msg[8] & 1:
+                        sync.report(data[2], now)
+            sync.flush(time.monotonic())
+    finally:
+        os.close(mon)
 
 
 def follow():
-    global last_key
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    sync = VolumeSync()
     while True:
+        try:
+            sync.from_log = False
+            monitor(sync)
+        except OSError:
+            # Treiber noch nicht bereit: wie bisher aus dem Protokoll lesen.
+            sync.from_log = True
+            follow_log(sync, time.monotonic() + 15)
+
+
+def follow_log(sync, until):
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    while time.monotonic() < until:
         try:
             f = open(CEC_LOG, "rb")
         except OSError:
@@ -110,9 +223,10 @@ def follow():
         ifd = libc.inotify_init1(os.O_CLOEXEC)
         libc.inotify_add_watch(ifd, CEC_LOG.encode(), IN_MODIFY)
         rest = b""
-        while True:
+        while time.monotonic() < until:
             # Ohne inotify (oder als Rückfall) spätestens jede Sekunde nachsehen
-            r, _, _ = select.select([ifd] if ifd >= 0 else [], [], [], 1.0)
+            r, _, _ = select.select([ifd] if ifd >= 0 else [], [], [], sync.timeout(time.monotonic()))
+            sync.resume_check()
             if r:
                 os.read(ifd, 4096)
             data = f.read()
@@ -122,14 +236,17 @@ def follow():
                 last = None
                 for line in lines:
                     line = line.decode("ascii", "replace")
-                    if VOLUME_KEY.search(line):
-                        last_key = time.monotonic()
+                    key = VOLUME_KEY.search(line)
+                    if key:
+                        sync.key(1 if key.group().endswith("1") else -1, time.monotonic())
                     m = REPORT.search(line)
                     if m:
                         last = int(m.group(1), 16)
                 if last is not None:
-                    apply(last)
+                    sync.report(last, time.monotonic())
+                sync.flush(time.monotonic())
                 continue
+            sync.flush(time.monotonic())
             # Datei rotiert oder gekürzt: neu öffnen
             try:
                 st = os.stat(CEC_LOG)
@@ -224,10 +341,11 @@ def tap_guarded():
             time.sleep(30)
 
 
-threading.Thread(target=subscribe, daemon=True).start()
-threading.Thread(target=tap_guarded, daemon=True).start()
-try:
-    follow()
-except Exception as e:
-    log("cec-sync.py abgebrochen: %r" % e)
-    raise
+if __name__ == "__main__":
+    threading.Thread(target=subscribe, daemon=True).start()
+    threading.Thread(target=tap_guarded, daemon=True).start()
+    try:
+        follow()
+    except Exception as e:
+        log("cec-sync.py abgebrochen: %r" % e)
+        raise

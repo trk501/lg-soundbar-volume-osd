@@ -36,11 +36,17 @@ fi
   sed -i -e 's/LS\.audioService\.volume\([^A-Za-z]\)/root.shownVolume\1/g' \
          -e 's/^\(    id: root\)$/\1\n    property int shownVolume: LS.audioService.volume/' $TMP/StarfishVolume.qml
   sed -i -e 's/LS\.audioService\.volume\([^A-Za-z]\)/volume.shownVolume\1/g' \
-         -e 's/^\(    function updateVisibility() {\)$/\1\n        if (!(volume.exterior \&\& (LS.audioService.cause === "volumeUp" || LS.audioService.cause === "volumeDown")))\n            volume.shownVolume = LS.audioService.volume;/' $TMP/StarfishVolumeView.qml
+         -e 's/^\(    function updateVisibility() {\)$/    \/\/ Beim ARC-Aufbau meldet webOS kurz die separate Lautstaerke des TV-Lautsprechers.\n    property bool lastOsdWasArc: false\n    property double osdWakeTime: Date.now()\n    onPowerStateObjChanged: {\n        if (powerStateObj \&\& (powerStateObj.state === "ACTIVE" || powerStateObj["sub processing"] === "prepare power on"))\n            root.osdWakeTime = Date.now();\n        if (powerStateObj \&\& powerStateObj["sub processing"] === "prepare power off" \&\& LS.audioService.soundOutput === "external_arc") {\n            root.lastOsdWasArc = true;\n            \/\/ Die anfangs aktive Bindung an den TV-Zaehler vor Quickboot loesen.\n            volume.shownVolume = volume.shownVolume;\n        }\n    }\n    function updateVisibility() {\n        var output = LS.audioService.soundOutput;\n        var sinceWake = Date.now() - root.osdWakeTime;\n        \/\/ Nur den automatischen Quellenwechsel ausblenden. Tasten immer direkt anzeigen.\n        if (root.lastOsdWasArc \&\& output === "tv_speaker" \&\& LS.audioService.cause === "setVolume"\n                \&\& sinceWake >= 0 \&\& sinceWake < 30000 \&\& !LS.audioService.muted \&\& !LS.audioService.disabled)\n            return;\n        root.lastOsdWasArc = output === "external_arc";\n        if (!(volume.exterior \&\& (LS.audioService.cause === "volumeUp" || LS.audioService.cause === "volumeDown")))\n            volume.shownVolume = LS.audioService.volume;/' $TMP/StarfishVolumeView.qml
+
+  sed -i 's/^    function update() {$/    PropertyAnimation {\n        id: upFeedback\n        target: levelUpIcon\n        property: "scale"\n        from: 1.65\n        to: 1\n        duration: 300\n        easing.type: Easing.OutQuad\n    }\n    PropertyAnimation {\n        id: downFeedback\n        target: levelDownIcon\n        property: "scale"\n        from: 1.65\n        to: 1\n        duration: 300\n        easing.type: Easing.OutQuad\n    }\n    function update() {\n        if (!LS.audioService.muted \&\& !LS.audioService.disabled) {\n            if (LS.audioService.cause === "volumeUp")\n                upFeedback.restart();\n            else if (LS.audioService.cause === "volumeDown")\n                downFeedback.restart();\n        }/' $TMP/StarfishVolume.qml
 
   # Nur einsetzen, wenn alle Ersetzungen genau wie erwartet gegriffen haben (z. B. nach Firmware-Update nicht mehr)
   if grep -q "exterior && !syncable" $TMP/StarfishVolume.qml \
      || [ "$(grep -c 'property int shownVolume' $TMP/StarfishVolume.qml)" != 1 ] \
+     || [ "$(grep -c 'id: upFeedback' $TMP/StarfishVolume.qml)" != 1 ] \
+     || [ "$(grep -c 'id: levelUpIcon' $TMP/StarfishVolume.qml)" != 1 ] \
+     || [ "$(grep -c 'id: levelDownIcon' $TMP/StarfishVolume.qml)" != 1 ] \
+     || [ "$(grep -c 'property bool lastOsdWasArc' $TMP/StarfishVolumeView.qml)" != 1 ] \
      || [ "$(grep -c 'volume.shownVolume = LS.audioService.volume' $TMP/StarfishVolumeView.qml)" != 1 ] \
      || grep -E 'LS\.audioService\.volume([^A-Za-z]|$)' $TMP/StarfishVolume.qml | grep -qv 'shownVolume: LS' \
      || grep -E 'LS\.audioService\.volume([^A-Za-z]|$)' $TMP/StarfishVolumeView.qml | grep -qv 'shownVolume = LS'; then
